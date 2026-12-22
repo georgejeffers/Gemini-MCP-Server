@@ -1,45 +1,17 @@
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { createClient } from './gemini-client.js';
-import { register as registerGenerateText } from './tools/generate-text.js';
-import { register as registerChat } from './tools/chat.js';
-import { register as registerGenerateWithSearch } from './tools/generate-with-search.js';
-import { register as registerCodeExecution } from './tools/code-execution.js';
-import { register as registerGenerateImage } from './tools/generate-image.js';
-import { register as registerEditImage, registerMulti as registerEditImageMulti } from './tools/edit-image.js';
+#!/usr/bin/env node
+import { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/stdio';
+import { apiKey } from './config.ts';
+import { createServer } from './server.ts';
 
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-if (!GEMINI_API_KEY) {
-  console.error('GEMINI_API_KEY environment variable is required');
-  process.exit(1);
+const server = serveStdio(createServer, {
+  // The default of 10 MB closes the connection on a few base64 images.
+  transport: new StdioServerTransport(undefined, undefined, { maxBufferSize: 100 * 1024 * 1024 }),
+  onerror: (error) => console.error(error),
+});
+console.error(`Gemini MCP server ready on stdio${apiKey ? '' : ' (GEMINI_API_KEY is not set: tools can be listed but not used)'}`);
+
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(signal, () => void server.close().finally(() => process.exit(0)));
 }
-
-const ai = createClient(GEMINI_API_KEY);
-
-const server = new McpServer(
-  { name: 'gemini', version: '2.0.0' },
-  { capabilities: { logging: {} } },
-);
-
-// Register all 7 tools
-registerGenerateText(server, ai);
-registerChat(server, ai);
-registerGenerateWithSearch(server, ai);
-registerCodeExecution(server, ai);
-registerGenerateImage(server, ai);
-registerEditImage(server, ai);
-registerEditImageMulti(server, ai);
-
-// Start stdio transport
-const transport = new StdioServerTransport();
-await server.connect(transport);
-console.error('Gemini MCP server v2.0 running on stdio');
-
-// Graceful shutdown
-function shutdown() {
-  server.close().catch(() => {});
-  process.exit(0);
-}
-
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+// Closing stdin ends the session. A request still waiting on Google would keep the process alive.
+process.stdin.on('close', () => setTimeout(() => process.exit(0), 1000).unref());
