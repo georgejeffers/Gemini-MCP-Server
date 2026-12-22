@@ -91,6 +91,8 @@ export function emptyReplyError(reply: Reply): Error {
  */
 async function whileWaiting<T>(ctx: ServerContext, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const { signal: cancelled, _meta } = ctx.mcpReq;
+  // A chat turn may be cancelled while it waits for the one before it.
+  cancelled.throwIfAborted();
   const stop = new AbortController();
   const stopped = new Promise<never>((_, reject) => {
     stop.signal.addEventListener('abort', () => reject(stop.signal.reason));

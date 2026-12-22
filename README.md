@@ -90,14 +90,14 @@ Put this in `.vscode/mcp.json`. VS Code asks for the key and stores it for you.
 
 ### Without cloning
 
-`npx` can build and run it straight from GitHub. The first start is slow because it installs and compiles, and you get whatever is on the default branch.
+`npx` can build and run it straight from GitHub. The first start is slow because it installs and compiles, and you get whatever is on the default branch. npm 12 and newer refuse GitHub packages without `--allow-git=root`; older versions ignore it.
 
 ```json
 {
   "mcpServers": {
     "gemini": {
       "command": "npx",
-      "args": ["-y", "github:georgejeffers/Gemini-MCP-Server"],
+      "args": ["-y", "--allow-git=root", "github:georgejeffers/Gemini-MCP-Server"],
       "env": {
         "GEMINI_API_KEY": "your-api-key"
       }

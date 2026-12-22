@@ -336,6 +336,25 @@ describe('chat', () => {
     assert.ok(!JSON.stringify(lastBody()).includes('stuck'));
   });
 
+  test('a turn cancelled while queued is never sent', async () => {
+    const client = await connect();
+    const { sessionId } = (await call(client, 'chat', { message: 'one' })).structured;
+    const good = stub.answer;
+    stub.requests = [];
+    stub.answer = () => 'hang';
+    const [first, second] = [new AbortController(), new AbortController()];
+    const turns = [first, second].map(({ signal }, i) =>
+      client.callTool({ name: 'chat', arguments: { message: `turn ${i}`, sessionId } }, { signal }),
+    );
+    await firstRequest();
+    second.abort();
+    first.abort();
+    await Promise.allSettled(turns);
+    stub.answer = good;
+    assert.equal((await call(client, 'chat', { message: 'two', sessionId })).structured.turnCount, 2);
+    assert.equal(stub.requests.length, 2);
+  });
+
   test('flags a truncated reply', async () => {
     stub.answer = () => ({ body: interaction([modelOutput(text('Half'))], 'incomplete') });
     assert.equal((await call(await connect(), 'chat', { message: 'hi' })).structured.truncated, true);
