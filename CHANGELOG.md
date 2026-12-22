@@ -10,6 +10,7 @@ Tool names, `GEMINI_API_KEY` and the start command (`node dist/index.js`) are un
 - `gemini-3-pro-preview` and `gemini-3-pro-image-preview` have been shut down by Google. If you name them in prompts or rules, use `gemini-helium` and `gemini-3-pro-image`, or leave the model out.
 - Tools are no longer marked read-only, because they send data to Google and use paid quota. Your client may ask for permission where it did not before.
 - `edit_image` and `edit_image_multi` keep the shape of the input image instead of forcing a square. Pass `aspectRatio: "1:1"` for the old result.
+- Unknown tool arguments are refused instead of being silently ignored.
 - The Smithery install is gone: Smithery retired its CLI and hosted connections on 31 October 2026. Use the README instructions.
 
 ### Changed
@@ -25,7 +26,7 @@ Tool names, `GEMINI_API_KEY` and the start command (`node dist/index.js`) are un
 
 - `imagePath` on `edit_image` and `path` on `edit_image_multi`, limited to folders set in `GEMINI_IMAGE_INPUT_DIRS`.
 - `GEMINI_IMAGE_OUTPUT_DIR` saves every generated image.
-- `thinkingLevel` on the text tools, 8K images, and four more aspect ratios.
+- `thinkingLevel` on the text tools, `temperature` and `maxOutputTokens` on `chat`, 512-pixel and 8K images, and four more aspect ratios.
 - Progress updates during long calls, and cancellation.
 
 ### Fixed
@@ -37,5 +38,7 @@ Tool names, `GEMINI_API_KEY` and the start command (`node dist/index.js`) are un
 - Images over 2 MB are saved to a file instead of being thrown away after you paid for them, and every image Gemini returns is delivered, not just the first.
 - Image types are detected, so a JPEG sent without `mimeType` is no longer labelled PNG.
 - `code_execution` returns charts, and says so when Gemini did not run any code.
-- Errors say what went wrong and what to do next.
+- Errors say what went wrong and what to do next, and whether the call may have been billed.
+- The API key is removed from errors, results and logs. Google's messages can quote it.
+- Calls longer than 5 minutes work on Node 22. A long answer that is interrupted returns the part that arrived.
 - The README's configuration pointed at a file that did not exist and was not valid for any client.

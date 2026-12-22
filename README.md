@@ -177,10 +177,11 @@ These were current on 22 December 2026. Google's [model list](https://ai.google.
 | --- | --- |
 | `gemini-helium` | Most text work |
 | `gemini-4-neon`, `gemini-4-carbon` | The hardest problems; slower and dearer |
-| `gemini-3.5-flash-lite` | High volume at the lowest cost |
+| `gemini-3.5-flash-lite` | Simple or high-volume text work; much cheaper than `gemini-helium` |
 | `gemini-nano-banana-3` | Most image work, up to 8K |
 | `gemini-3-pro-image` | Complex layouts and exact text, up to 4K |
 | `gemini-3.1-flash-lite-image` | Fast images, 1K only |
+| `gemini-3.1-flash-image` | Small 512-pixel images, also up to 4K |
 
 If a model has been retired, the error lists the models your key can use. `gemini-flash-latest` is Google's own alias for its newest Flash model, if you would rather follow that than pick one.
 
@@ -191,9 +192,9 @@ Text tools also take `thinkingLevel` (`minimal`, `low`, `medium`, `high`, `xhigh
 - Chat sessions live in the server's memory. They end when the client restarts the server, and only the 100 most recently used are kept.
 - Gemini sees only what is passed to the tool. It cannot see your conversation, files or screen.
 - `code_execution` runs Python only, for up to 30 seconds per run, with a [fixed set of libraries](https://ai.google.dev/gemini-api/docs/code-execution#supported-libraries).
-- Input images must be PNG, JPEG or WebP. Files can be up to 20 MB.
+- Input images must be PNG, JPEG or WebP, and at most 70 MB in total per call. That fits Google's [100 MB per request](https://ai.google.dev/gemini-api/docs/file-input-methods), since sending an image adds a third to its size. One Google page still says 20 MB, so Google may turn down large requests; the error will say so.
 - Images are returned inline up to 2 MB per call. Larger ones are saved to `GEMINI_IMAGE_OUTPUT_DIR`, or to a temporary folder if that is not set, and the tool returns the path.
-- A call stops after 10 minutes.
+- A call stops after 10 minutes. Google may still bill it. If a long answer is interrupted, you get the part that arrived, marked as truncated.
 - Audio, video, PDFs, embeddings and Vertex AI are not supported.
 
 ## Questions
@@ -204,7 +205,7 @@ The server is free. Google bills your API key at its [Gemini API prices](https:/
 
 ### What happens to my data?
 
-Your prompts and images go to Google under the [Gemini API terms](https://ai.google.dev/gemini-api/terms). The server asks Google not to store each interaction (`store: false`). Google still processes it, may use free-tier content to improve its products, and keeps search prompts and answers for 30 days. The server itself has no telemetry and writes nothing to disk except images.
+Your prompts and images go to Google under the [Gemini API terms](https://ai.google.dev/gemini-api/terms). The server asks Google not to store each interaction (`store: false`). Google still processes it, may use free-tier content to improve its products, and keeps search prompts and answers for 30 days. The server itself has no telemetry and writes nothing to disk except images. Your API key is removed from everything it returns or logs.
 
 ### Can it read files on my computer?
 
@@ -214,9 +215,9 @@ Only images, and only after you set `GEMINI_IMAGE_INPUT_DIRS` or `GEMINI_IMAGE_O
 
 The tools are not marked read-only, because each call sends data to Google and can cost money. Most clients let you allow a tool permanently.
 
-### What do I have to do with search results?
+### May I show search results to other people?
 
-If you show them to other people, Google's [terms](https://ai.google.dev/gemini-api/terms#grounding-with-google-search) require the answer to appear unmodified with its links and Google's Search Suggestions. The suggestions are included in the result as an HTML resource.
+Google's [terms for Grounding with Google Search](https://ai.google.dev/gemini-api/terms#grounding-with-google-search) say that grounded results may be displayed only together with their Search Suggestions, and only to the end user who submitted the prompt. They also forbid changing the results, and limit storing them. Read them before you publish, share or automate anything built on `generate_with_search`. The tool returns the Search Suggestions as an HTML resource next to the answer; not every MCP client displays it.
 
 ## Troubleshooting
 
@@ -226,6 +227,7 @@ If you show them to other people, Google's [terms](https://ai.google.dev/gemini-
 | The client cannot start the server | Check the path in `args` is absolute and ends in `dist/index.js`, and that you ran `npm run build`. If `node` is not found, use the full path that `which node` prints |
 | "Model was not found" | The model is retired or not open to your key. Pick one from the list in the error, or change `GEMINI_MODEL` or `GEMINI_IMAGE_MODEL` |
 | "Rate limit or quota reached" | Wait, use another model, or check your [limits in AI Studio](https://aistudio.google.com/rate-limit) |
+| "The call may have been billed" | The connection broke or time ran out after the request was sent. Check your usage in AI Studio before repeating a large image or a long prompt |
 | Calls time out | Lower `thinkingLevel`, pick a faster model, or raise the client's tool timeout. The server reports progress every 10 seconds to clients that ask for it |
 | "Reading image files is off" | Set `GEMINI_IMAGE_INPUT_DIRS` |
 
@@ -238,7 +240,9 @@ npm run build
 npm test
 ```
 
-The tests start the built server and use the real Google SDK against a local stub, so they need no key. They cover MCP protocol versions 2025 and 2026-07-28. To check against the real API, which makes 5 billable calls:
+If you set `GOOGLE_GENAI_DEBUG=true`, the Google SDK logs every request and reply to stderr, prompts included.
+
+The tests start the built server and use the real Google SDK against a local stub, so they need no key. They cover MCP protocol versions 2025 and 2026-07-28. `SLOW_TESTS=1 npm test` adds a five-minute check of long waits. To check against the real API, which makes 5 billable calls:
 
 ```bash
 GEMINI_API_KEY=your-api-key npm run test:live
