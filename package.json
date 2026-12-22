@@ -1,24 +1,58 @@
 {
-  "name": "gemini-mcp-server",
-  "version": "2.0.0",
+  "name": "@georgejeffers/gemini-mcp-server",
+  "version": "3.0.0",
+  "description": "MCP server for the Google Gemini API: text generation, multi-turn chat, Google Search grounding with sources, Python code execution, and Nano Banana image generation and editing.",
+  "mcpName": "io.github.georgejeffers/gemini-mcp-server",
   "type": "module",
-  "description": "A TypeScript MCP server for Google Gemini — text, chat, search, code execution, and image generation.",
-  "main": "dist/index.js",
-  "scripts": {
-    "build": "tsc",
-    "start": "node dist/index.js",
-    "dev": "tsc -w"
+  "bin": {
+    "gemini-mcp-server": "dist/index.js"
   },
-  "keywords": ["mcp", "gemini", "ai", "typescript"],
-  "author": "GeorgeJeffers",
+  "files": [
+    "dist",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc",
+    "prepare": "npm run build",
+    "start": "node dist/index.js",
+    "test": "node --test test/*.test.ts",
+    "test:live": "node test/live.ts"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "gemini",
+    "google-gemini",
+    "gemini-api",
+    "google-search-grounding",
+    "code-execution",
+    "image-generation",
+    "image-editing",
+    "nano-banana"
+  ],
+  "author": "George Jefferson (https://github.com/georgejeffers)",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/georgejeffers/Gemini-MCP-Server.git"
+  },
+  "homepage": "https://github.com/georgejeffers/Gemini-MCP-Server#readme",
+  "bugs": {
+    "url": "https://github.com/georgejeffers/Gemini-MCP-Server/issues"
+  },
   "dependencies": {
-    "@google/genai": "^1.42.0",
-    "@modelcontextprotocol/sdk": "^1.26.0",
-    "zod": "^3.24.1"
+    "@google/genai": "^3.12.0",
+    "@modelcontextprotocol/server": "^2.6.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
-    "typescript": "^5.7.0"
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2"
   }
 }
