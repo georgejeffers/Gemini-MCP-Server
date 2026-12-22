@@ -1,14 +1,20 @@
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 export interface StubRequest {
   method: string;
   path: string;
   headers: IncomingMessage['headers'];
   body: any;
+  /** True once the server closed the connection before getting an answer. */
+  dropped: boolean;
 }
 
-type Answer = { status?: number; body: unknown } | 'hang'; // never answers
+type Answer =
+  | { status?: number; body: unknown; delay?: { headers?: number; body?: number } }
+  | 'hang' // never answers
+  | 'drop'; // closes the connection instead of answering
 
 /** Local stand-in for generativelanguage.googleapis.com. Each test sets `answer`. */
 export async function startStub() {
@@ -27,11 +33,17 @@ export async function startStub() {
       path: req.url!,
       headers: req.headers,
       body: raw ? JSON.parse(raw) : undefined,
+      dropped: false,
     };
+    res.on('close', () => (request.dropped = !res.writableFinished));
     stub.requests.push(request);
     const answer = stub.answer(request);
     if (answer === 'hang') return;
+    if (answer === 'drop') return void req.socket.destroy();
+    await sleep(answer.delay?.headers ?? 0);
     res.writeHead(answer.status ?? 200, { 'content-type': 'application/json' });
+    res.flushHeaders();
+    await sleep(answer.delay?.body ?? 0);
     res.end(JSON.stringify(answer.body));
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

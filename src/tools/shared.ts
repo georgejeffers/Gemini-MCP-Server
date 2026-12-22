@@ -7,7 +7,7 @@ export const modelId = z
   .regex(/^[a-z0-9][a-z0-9._-]*$/i, 'Use a bare model ID such as "gemini-helium", without "models/"');
 
 export const TEXT_MODELS =
-  'Examples: gemini-helium (general purpose), gemini-4-neon or gemini-4-carbon (hardest problems, slower and dearer), gemini-3.5-flash-lite (cheapest). Any current Gemini API model ID works.';
+  'Examples: gemini-helium (general purpose), gemini-4-neon or gemini-4-carbon (hardest problems, slower and dearer), gemini-3.5-flash-lite (fast and cheap). Any current Gemini API model ID works.';
 
 export const thinkingLevel = z
   .enum(['minimal', 'low', 'medium', 'high', 'xhigh'])

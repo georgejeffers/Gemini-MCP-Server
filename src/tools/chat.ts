@@ -2,8 +2,8 @@ import type { Interactions } from '@google/genai';
 import type { McpServer, ServerContext } from '@modelcontextprotocol/server';
 import * as z from 'zod';
 import { textModel } from '../config.ts';
-import { ask, emptyReplyError } from '../gemini.ts';
-import { annotations, generationConfig, modelId, TEXT_MODELS, thinkingLevel } from './shared.ts';
+import { ask, cutOffNotice, emptyReplyError } from '../gemini.ts';
+import { annotations, generationConfig, generationInputs, modelId, TEXT_MODELS } from './shared.ts';
 
 interface Session {
   model: string;
@@ -14,12 +14,11 @@ interface Session {
   lastTurn: Promise<unknown>;
 }
 
-interface Turn {
+type Turn = Parameters<typeof generationConfig>[0] & {
   message: string;
   model?: string;
   systemInstruction?: string;
-  thinkingLevel?: z.infer<typeof thinkingLevel>;
-}
+};
 
 const MAX_SESSIONS = 100;
 // In order of use, least recent first.
@@ -52,7 +51,13 @@ async function send(ctx: ServerContext, session: Session, turn: Turn) {
   session.model = model;
   session.systemInstruction = systemInstruction;
   session.turnCount++;
-  return { response: reply.text, turnCount: session.turnCount, truncated: reply.truncated };
+  const [notice] = cutOffNotice(reply);
+  return {
+    response: reply.text,
+    turnCount: session.turnCount,
+    truncated: notice !== undefined,
+    ...(notice && { notice }),
+  };
 }
 
 export function registerChat(server: McpServer): void {
@@ -64,12 +69,13 @@ export function registerChat(server: McpServer): void {
         'Hold a multi-turn conversation with a Google Gemini model that remembers earlier turns. Omit sessionId to start; pass the returned sessionId to continue. ' +
         'Use it when follow-up questions are likely; for a single question use generate_text. Gemini sees only the messages sent here, not this conversation, local files or the web. ' +
         `Sessions live in this server's memory: they end when it restarts, and only the ${MAX_SESSIONS} most recently used are kept.`,
-      inputSchema: z.object({
+      inputSchema: z.strictObject({
         message: z.string().min(1).describe('The next message to Gemini'),
         sessionId: z
           .string()
           .optional()
           .describe('sessionId from an earlier chat result. Omit it to start a new conversation'),
+        ...generationInputs,
         model: modelId
           .optional()
           .describe(
@@ -79,13 +85,13 @@ export function registerChat(server: McpServer): void {
           .string()
           .optional()
           .describe('Role, tone or format rules. Kept for the whole session; a new value applies from this turn on'),
-        thinkingLevel,
       }),
       outputSchema: z.object({
         sessionId: z.string().describe('Pass this to continue the conversation'),
         response: z.string().describe("Gemini's reply"),
         turnCount: z.number().describe('Completed turns in this session'),
-        truncated: z.boolean().describe('True if the reply was cut off at the output limit'),
+        truncated: z.boolean().describe('True if the reply is incomplete'),
+        notice: z.string().optional().describe('Why the reply is incomplete and what to do'),
       }),
       annotations,
     },

@@ -3,7 +3,8 @@ import type { McpServer, ServerContext } from '@modelcontextprotocol/server';
 import * as z from 'zod';
 import { imageModel } from '../config.ts';
 import { ask } from '../gemini.ts';
-import { deliverImages, imagesIn, loadImage } from '../images.ts';
+import { deliverImages, imagesIn, loadImages } from '../images.ts';
+import { redact } from '../redact.ts';
 import { annotations, modelId, textBlock } from './shared.ts';
 
 const imageInputs = {
@@ -15,11 +16,11 @@ const imageInputs = {
   aspectRatio: z
     .enum(['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9', '1:4', '4:1', '1:8', '8:1'])
     .optional()
-    .describe('Width:height. Omit to match the input image, or for a square when there is none. 1:4, 4:1, 1:8 and 8:1 do not work on gemini-3-pro-image.'),
+    .describe('Width:height. Omit to match the input image, or for a square when there is none. 1:4, 4:1, 1:8 and 8:1 do not work on gemini-3-pro-image or gemini-2.5-flash-image.'),
   imageSize: z
-    .enum(['1K', '2K', '4K', '8K'])
+    .enum(['512', '1K', '2K', '4K', '8K'])
     .optional()
-    .describe('Resolution. Omit for 1K. Larger sizes cost more and can take minutes. 8K works only on gemini-nano-banana-3.'),
+    .describe('Resolution. Omit for 1K. Larger sizes cost more and can take minutes. 512 works only on gemini-3.1-flash-image and 8K only on gemini-nano-banana-3. gemini-3.1-flash-lite-image and gemini-2.5-flash-image make 1K only.'),
 };
 
 const RESULT_NOTE =
@@ -44,14 +45,17 @@ async function makeImages(
     ],
   });
   const images = imagesIn(reply.output);
+  const said = reply.text ? ` Gemini said: "${redact(reply.text).slice(0, 500)}"` : '';
   if (images.length === 0) {
     throw new Error(
-      reply.text
-        ? `Gemini returned text instead of an image: "${reply.text.slice(0, 500)}" Change the prompt, and check that "${input.model}" is an image model.`
-        : `Gemini returned no image. Change the prompt, and check that "${input.model}" is an image model.`,
+      reply.cutOff
+        ? `No image was made. ${reply.cutOff.reason} Try a simpler prompt, a smaller imageSize or another image model.${said}`
+        : `Gemini returned no image. Change the prompt, and check that "${input.model}" is an image model.${said}`,
     );
   }
-  return { content: [...(await deliverImages(images)), ...(reply.text ? [textBlock(reply.text)] : [])] };
+  const notes = reply.cutOff ? [`[Incomplete: images may be missing or unfinished. ${reply.cutOff.reason}]`] : [];
+  if (reply.text) notes.push(reply.text);
+  return { content: [...(await deliverImages(images)), ...notes.map(textBlock)] };
 }
 
 export function registerImages(server: McpServer): void {
@@ -61,7 +65,7 @@ export function registerImages(server: McpServer): void {
       title: 'Generate an image with Gemini',
       description:
         `Create a new image from a text description with a Google Gemini image model (Nano Banana). To change or combine existing images use edit_image or edit_image_multi. Not for diagrams or charts that must match exact data. ${RESULT_NOTE}`,
-      inputSchema: z.object({
+      inputSchema: z.strictObject({
         prompt: z
           .string()
           .min(1)
@@ -79,12 +83,12 @@ export function registerImages(server: McpServer): void {
       title: 'Edit an image with Gemini',
       description:
         `Change one existing image by describing the edit, with a Google Gemini image model (Nano Banana). Give the image as imagePath or as base64 in image, not both. For several input images use edit_image_multi. The original file is never changed. ${RESULT_NOTE}`,
-      inputSchema: z.object({
+      inputSchema: z.strictObject({
         prompt: z.string().min(1).describe('What to change and what to keep, for example "Make the sky orange; keep everything else the same"'),
         imagePath: z
           .string()
           .optional()
-          .describe('Absolute path of a PNG, JPEG or WebP file, 20 MB at most. Must be in a folder the user has allowed (GEMINI_IMAGE_INPUT_DIRS or GEMINI_IMAGE_OUTPUT_DIR)'),
+          .describe('Absolute path of a PNG, JPEG or WebP file, 70 MB at most. Must be in a folder the user has allowed (GEMINI_IMAGE_INPUT_DIRS or GEMINI_IMAGE_OUTPUT_DIR)'),
         image: z.string().min(1).optional().describe('Base64 of a PNG, JPEG or WebP image. Prefer imagePath when the image is a file'),
         mimeType,
         ...imageInputs,
@@ -92,7 +96,7 @@ export function registerImages(server: McpServer): void {
       annotations,
     },
     async ({ image, imagePath, ...input }, ctx) =>
-      makeImages(ctx, input, [await loadImage({ data: image, path: imagePath }, 'The input image')]),
+      makeImages(ctx, input, await loadImages([{ data: image, path: imagePath }])),
   );
 
   server.registerTool(
@@ -101,24 +105,24 @@ export function registerImages(server: McpServer): void {
       title: 'Combine images with Gemini',
       description:
         `Make one image from 1 to 14 reference images and a text prompt with a Google Gemini image model (Nano Banana), for example to put a product into a scene or copy a style. For a change to a single image use edit_image. The original files are never changed. ${RESULT_NOTE}`,
-      inputSchema: z.object({
+      inputSchema: z.strictObject({
         prompt: z.string().min(1).describe('The image to make. Refer to the references by order: "the first image", "the second image"'),
         images: z
           .array(
-            z.object({
-              path: z.string().optional().describe('Absolute path of a PNG, JPEG or WebP file in a folder the user has allowed, 20 MB at most'),
+            z.strictObject({
+              path: z.string().optional().describe('Absolute path of a PNG, JPEG or WebP file in a folder the user has allowed'),
               data: z.string().min(1).optional().describe('Base64 of a PNG, JPEG or WebP image. Prefer path when the image is a file'),
               mimeType,
             }),
           )
           .min(1)
           .max(14)
-          .describe('Reference images in order. Give each one path or data, not both'),
+          .describe('Reference images in order. Give each one path or data, not both. All images together may be 70 MB at most'),
         ...imageInputs,
       }),
       annotations,
     },
     async ({ images, ...input }, ctx) =>
-      makeImages(ctx, input, await Promise.all(images.map((image, i) => loadImage(image, `Image ${i + 1}`)))),
+      makeImages(ctx, input, await loadImages(images)),
   );
 }

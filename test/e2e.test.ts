@@ -1,7 +1,7 @@
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
@@ -38,7 +38,7 @@ afterEach(async () => {
   open = [];
 });
 
-async function connect(env: Record<string, string> = {}, era?: '2026-07-28') {
+async function connect(env: Record<string, string> = {}, era?: '2026-07-28', nodeArgs: string[] = []) {
   const client = new Client(
     { name: 'test', version: '1.0.0' },
     era ? { versionNegotiation: { mode: { pin: era } } } : {},
@@ -46,7 +46,7 @@ async function connect(env: Record<string, string> = {}, era?: '2026-07-28') {
   await client.connect(
     new StdioClientTransport({
       command: process.execPath,
-      args: [SERVER],
+      args: [...nodeArgs, SERVER],
       env: { GEMINI_API_KEY: 'test-key', GOOGLE_GEMINI_BASE_URL: stub.url, ...env },
       stderr: 'ignore',
     }),
@@ -67,7 +67,23 @@ async function call(client: Client, name: string, args: Record<string, unknown>)
   };
 }
 
+/** Starts the server without a client, sends one call and collects everything it prints. */
+async function rawCall(env: Record<string, string>, nodeArgs: string[] = []) {
+  const child = spawn(process.execPath, [...nodeArgs, SERVER], { env: { GOOGLE_GEMINI_BASE_URL: stub.url, ...env } });
+  let [stdout, stderr] = ['', ''];
+  child.stdout.on('data', (chunk) => (stdout += chunk));
+  child.stderr.on('data', (chunk) => (stderr += chunk));
+  const params = { name: 'generate_text', arguments: { prompt: 'hi' } };
+  child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params })}\n`);
+  while (!stdout.includes('"id":1')) await once(child.stdout, 'data');
+  child.stdin.end();
+  await once(child, 'exit');
+  return { stdout, stderr, messages: stdout.trim().split('\n').map((line) => JSON.parse(line)) };
+}
+
 const lastBody = () => stub.requests.at(-1)!.body;
+/** Node arguments that run some code in the server process before the server starts. */
+const preload = (code: string) => ['--import', `data:text/javascript,${encodeURIComponent(code)}`];
 const firstRequest = async () => {
   while (stub.requests.length === 0) await new Promise((resolve) => setTimeout(resolve, 10));
 };
@@ -164,6 +180,197 @@ describe('process', () => {
     await firstRequest();
     child.stdin.end();
     assert.deepEqual(await once(child, 'exit'), [0, null]);
+  });
+});
+
+describe('secrets and stdout', () => {
+  const key = 'AIzaSy-secret/key+0123456789';
+
+  test('SDK debug output goes to stderr, without the key', async () => {
+    const { messages, stderr } = await rawCall({ GEMINI_API_KEY: key, GOOGLE_GENAI_DEBUG: 'true' });
+    assert.equal(messages.length, 1);
+    assert.match(stderr, /x-goog-api-key: \[GEMINI_API_KEY\]/);
+    assert.ok(!stderr.includes(key));
+    assert.equal(stub.requests[0]!.headers['x-goog-api-key'], key);
+  });
+
+  test('upstream messages that quote the key are redacted', async () => {
+    const quotes = [key, encodeURIComponent(key), `${'x'.repeat(485)}${key}`];
+    for (const quote of quotes) {
+      for (const answer of [
+        apiError(403, 'permission_denied', `Consumer 'api_key:${quote}' has been suspended.`),
+        apiError(400, 'invalid_request', `Bad key ${quote}`),
+        { status: 502, body: quote }, // not the documented error shape
+        { body: interaction([modelOutput(text(`Your key is ${quote}`))]) },
+        { body: interaction([], 'failed', { errors: [{ message: quote }] }) },
+      ]) {
+        stub.answer = () => answer;
+        const { stdout, stderr } = await rawCall({ GEMINI_API_KEY: key });
+        assert.ok(!/AIzaSy/.test(stdout + stderr), stdout);
+      }
+    }
+  });
+
+  test('a malformed key is refused without being shown', async () => {
+    for (const bad of ['AIzaSy-first\nsecond-half', 'AIzaSy first', 'AIzaSy-\u201cquoted\u201d']) {
+      const { stdout, stderr } = await rawCall({ GEMINI_API_KEY: bad });
+      assert.match(stdout, /GEMINI_API_KEY contains a space, line break/);
+      assert.ok(!/AIzaSy|second-half/.test(stdout + stderr));
+    }
+    assert.equal(stub.requests.length, 0);
+  });
+
+  test('a crash does not print the key', async () => {
+    const child = spawn(process.execPath, [
+      ...preload(`setTimeout(() => { throw new Error('bad ' + process.env.GEMINI_API_KEY) }, 500)`),
+      SERVER,
+    ], { env: { GEMINI_API_KEY: key } });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => (stderr += chunk));
+    assert.deepEqual(await once(child, 'exit'), [1, null]);
+    assert.match(stderr, /bad \[GEMINI_API_KEY\]/);
+    assert.ok(!stderr.includes(key));
+  });
+});
+
+describe('slow and broken connections', () => {
+  test("Node's own 300 s limits are off for every request", async () => {
+    const spy = `
+      await fetch('data:,x');
+      const node = globalThis[Symbol.for('undici.globalDispatcher.1')];
+      const dispatch = node.dispatch;
+      node.dispatch = function (options, handler) {
+        process.stderr.write('LIMITS ' + options.headersTimeout + ' ' + options.bodyTimeout + '\\n');
+        return dispatch.call(this, options, handler);
+      };`;
+    const { stderr } = await rawCall({ GEMINI_API_KEY: 'test-key' }, preload(spy));
+    assert.deepEqual(stderr.match(/LIMITS.*/g), ['LIMITS 0 0']);
+  });
+
+  test('waits longer than 300 s for the headers or the body', { skip: !process.env.SLOW_TESTS }, async () => {
+    stub.answer = ({ body }) => ({
+      delay: { [body.input as 'headers' | 'body']: 310_000 },
+      body: interaction([modelOutput(text('ok'))]),
+    });
+    const client = await connect();
+    const results = await Promise.all(
+      ['headers', 'body'].map((prompt) =>
+        client.callTool({ name: 'generate_text', arguments: { prompt } }, { timeout: 400_000 }),
+      ),
+    );
+    for (const result of results) assert.deepEqual(result.content, [{ type: 'text', text: 'ok' }]);
+  });
+
+  test('cancelling stops the request, also after garbage collection', async () => {
+    stub.answer = () => 'hang';
+    const client = await connect({}, undefined, ['--expose-gc', ...preload('setInterval(gc, 20).unref()')]);
+    const abort = new AbortController();
+    const pending = client.callTool({ name: 'generate_text', arguments: { prompt: 'hi' } }, { signal: abort.signal });
+    await firstRequest();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(stub.requests[0]!.dropped, false);
+    abort.abort();
+    await assert.rejects(pending);
+    for (let i = 0; i < 100 && !stub.requests[0]!.dropped; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(stub.requests[0]!.dropped);
+  });
+
+  test('a connection lost after sending warns that the call may have been billed, and is not repeated', async () => {
+    stub.answer = () => 'drop';
+    const result = await call(await connect(), 'generate_text', { prompt: 'hi' });
+    assert.ok(result.isError);
+    assert.match(result.text, /may have been billed/);
+    assert.equal(stub.requests.length, 1);
+  });
+
+  test('a timeout warns that the call may have been billed', async () => {
+    stub.answer = () => 'hang';
+    // Shortens only the 10 minute limit.
+    const hurry = preload(`
+      const real = globalThis.setTimeout;
+      globalThis.setTimeout = (run, ms, ...rest) => real(run, ms === 600000 ? 300 : ms, ...rest);`);
+    const result = await call(await connect({}, undefined, hurry), 'generate_text', { prompt: 'hi' });
+    assert.ok(result.isError);
+    assert.match(result.text, /did not answer within 10 minutes.*may have been billed/);
+  });
+});
+
+describe('answers that take several requests', () => {
+  const firstHalf = interaction([thought, modelOutput(text('First half'))], 'requires_continuation', {
+    continuation_token: 'next',
+  });
+
+  test('are joined', async () => {
+    stub.answer = ({ body }) => ({
+      body: body.continuation_token ? interaction([modelOutput(text(', second half'))]) : firstHalf,
+    });
+    assert.equal((await call(await connect(), 'generate_text', { prompt: 'hi' })).text, 'First half, second half');
+  });
+
+  test('keep the part that arrived when a later request fails', async () => {
+    stub.answer = ({ body }) => (body.continuation_token ? apiError(500, 'api_error', 'It broke.') : { body: firstHalf });
+    const client = await connect();
+    const result = await call(client, 'generate_text', { prompt: 'hi' });
+    assert.equal(result.isError, false);
+    assert.equal(result.content[0].text, 'First half');
+    assert.match(result.content[1].text, /Truncated.*interrupted partway.*HTTP 500.*It broke/);
+    assert.ok(!result.text.includes('maxOutputTokens'));
+
+    const chat = await call(client, 'chat', { message: 'hi' });
+    assert.equal(chat.structured.response, 'First half');
+    assert.equal(chat.structured.truncated, true);
+    assert.match(chat.structured.notice, /It broke/);
+  });
+
+  test('keep partial text from any unfinished status', async () => {
+    stub.answer = () => ({ body: interaction([modelOutput(text('Part'))], 'budget_exceeded') });
+    const result = await call(await connect(), 'generate_text', { prompt: 'hi' });
+    assert.equal(result.isError, false);
+    assert.match(result.text, /^Part\n\[Truncated.*budget_exceeded/);
+  });
+});
+
+describe('arguments and replies outside the schema', () => {
+  test('unknown arguments are refused by every tool', async () => {
+    const client = await connect();
+    const data = png().toString('base64');
+    const calls: [string, Record<string, unknown>][] = [
+      ['generate_text', { prompt: 'x' }],
+      ['chat', { message: 'x' }],
+      ['generate_with_search', { prompt: 'x' }],
+      ['code_execution', { prompt: 'x' }],
+      ['generate_image', { prompt: 'x' }],
+      ['edit_image', { prompt: 'x', image: data }],
+      ['edit_image_multi', { prompt: 'x', images: [{ data }] }],
+    ];
+    for (const [name, args] of calls) {
+      const result = await call(client, name, { ...args, maxTokens: 5 });
+      assert.ok(result.isError, name);
+      assert.match(result.text, /maxTokens/);
+    }
+    assert.ok((await call(client, 'edit_image_multi', { prompt: 'x', images: [{ data, url: 'y' }] })).isError);
+    assert.equal(stub.requests.length, 0);
+  });
+
+  test('replies with missing fields do not lose the answer', async () => {
+    const client = await connect();
+    const sparse = [
+      { type: 'thought' },
+      { type: 'google_search_call', id: 's' },
+      { type: 'google_search_result', call_id: 's' },
+      { type: 'google_search_result', call_id: 's', result: [{}] },
+      { type: 'code_execution_call', id: 'c' },
+      { type: 'code_execution_result', call_id: 'c' },
+      { type: 'model_output' },
+      modelOutput({ type: 'text' }, { type: 'image' }, text('Answer', [{ type: 'url_citation' }])),
+    ];
+    stub.answer = () => ({ body: interaction(sparse) });
+    for (const name of ['generate_text', 'generate_with_search', 'code_execution']) {
+      const result = await call(client, name, { prompt: 'x' });
+      assert.equal(result.isError, false, result.text);
+      assert.match(result.text, /Answer/);
+    }
+    assert.equal((await call(client, 'chat', { message: 'x' })).structured.response, 'Answer');
   });
 });
 
@@ -264,9 +471,9 @@ describe('upstream errors say what to do next', () => {
   });
 
   test('an unreachable API', async () => {
-    const result = await call(await connect({ GOOGLE_GEMINI_BASE_URL: 'http://127.0.0.1:1' }), 'generate_text', { prompt: 'hi' });
+    const result = await call(await connect({ GOOGLE_GEMINI_BASE_URL: 'http://127.0.0.1:59999' }), 'generate_text', { prompt: 'hi' });
     assert.ok(result.isError);
-    assert.match(result.text, /Could not reach the Gemini API/);
+    assert.match(result.text, /Could not reach the Gemini API, so nothing was sent/);
   });
 });
 
@@ -355,9 +562,13 @@ describe('chat', () => {
     assert.equal(stub.requests.length, 2);
   });
 
-  test('flags a truncated reply', async () => {
+  test('flags a truncated reply, with advice that chat can follow', async () => {
     stub.answer = () => ({ body: interaction([modelOutput(text('Half'))], 'incomplete') });
-    assert.equal((await call(await connect(), 'chat', { message: 'hi' })).structured.truncated, true);
+    const client = await connect();
+    const { structured } = await call(client, 'chat', { message: 'hi', maxOutputTokens: 5 });
+    assert.equal(structured.truncated, true);
+    assert.match(structured.notice, /maxOutputTokens/);
+    assert.equal(lastBody().generation_config.max_output_tokens, 5);
   });
 });
 
@@ -393,7 +604,7 @@ describe('search', () => {
     assert.equal(content[0].text, answer);
     assert.equal(
       content[1].text,
-      `Sources (keep these links with the answer):
+      `Sources (show these links with the answer):
 1. a.example: https://a.example/1
    Supports: "Málaga won 2–1."
    Supports: "The final was in Berlin."
@@ -492,10 +703,29 @@ describe('image output', () => {
     assert.match(result.text, /could not be saved/);
   });
 
+  test('unfinished image replies are marked, without advice about output tokens', async () => {
+    const client = await connect();
+    stub.answer = () => ({ body: interaction([modelOutput(image(png()))], 'incomplete') });
+    const partial = await call(client, 'generate_image', { prompt: 'two cats' });
+    assert.equal(partial.images.length, 1);
+    assert.match(partial.text, /Incomplete/);
+    stub.answer = () => ({ body: interaction([modelOutput(text('Working on it'))], 'incomplete') });
+    const none = await call(client, 'generate_image', { prompt: 'two cats' });
+    assert.ok(none.isError);
+    assert.match(none.text, /No image was made.*output limit.*smaller imageSize.*Working on it/);
+    assert.ok(!`${partial.text}${none.text}`.includes('maxOutputTokens'));
+  });
+
+  test('an image is returned inline when no file can be written', async () => {
+    stub.answer = () => ({ body: interaction([modelOutput(image(png(3 * 1024 * 1024)))]) });
+    const client = await connect({ TMPDIR: '/nonexistent', TMP: '/nonexistent', TEMP: '/nonexistent' });
+    assert.equal((await call(client, 'generate_image', { prompt: 'a cat' })).images.length, 1);
+  });
+
   test('text instead of an image is an error that quotes the text', async () => {
     const result = await call(await connect(), 'generate_image', { prompt: 'a cat' });
     assert.ok(result.isError);
-    assert.match(result.text, /returned text instead of an image: "ok"/);
+    assert.match(result.text, /Gemini said: "ok"/);
   });
 });
 
@@ -536,6 +766,60 @@ describe('image input', () => {
     }
     assert.equal(stub.requests.length, 0);
   });
+
+  test('refuses more than 70 MB of images in total before calling Google', async () => {
+    const dir = await tempDir();
+    const file = path.join(dir, 'a.png');
+    await writeFile(file, png(6 * 1024 * 1024));
+    const client = await connect({ GEMINI_IMAGE_INPUT_DIRS: dir });
+    const mix = (count: number) =>
+      call(client, 'edit_image_multi', { prompt: 'mix', images: Array(count).fill({ path: file }) });
+    const over = await mix(12);
+    assert.ok(over.isError);
+    assert.match(over.text, /over 70 MB in total/);
+    const data = png(45 * 1024 * 1024).toString('base64');
+    assert.match((await call(client, 'edit_image_multi', { prompt: 'x', images: [{ data }, { data }] })).text, /over 70 MB/);
+    assert.equal(stub.requests.length, 0);
+    assert.equal((await mix(11)).isError, false);
+    assert.ok(JSON.stringify(lastBody()).length < 100_000_000);
+  });
+
+  test('refuses a named pipe instead of waiting for it', async () => {
+    const dir = await tempDir();
+    execFileSync('mkfifo', [path.join(dir, 'a.png')]);
+    const client = await connect({ GEMINI_IMAGE_INPUT_DIRS: dir });
+    assert.ok((await call(client, 'edit_image', { prompt: 'x', imagePath: path.join(dir, 'a.png') })).isError);
+  });
+
+  for (const swapBack of [false, true]) {
+    test(`refuses a folder swapped for a link while opening${swapBack ? ', then swapped back' : ''}`, async () => {
+      const root = await tempDir();
+      const [allowed, outside] = [path.join(root, 'allowed'), path.join(root, 'outside')];
+      await mkdir(path.join(allowed, 'sub'), { recursive: true });
+      await mkdir(outside);
+      await writeFile(path.join(allowed, 'sub', 'a.png'), png());
+      await writeFile(path.join(outside, 'a.png'), png(200));
+      const sub = JSON.stringify(path.join(allowed, 'sub'));
+      const swap = preload(`
+        import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+        const open = fs.promises.open;
+        fs.promises.open = async (file, ...rest) => {
+          if (!String(file).startsWith(${sub})) return open(file, ...rest);
+          fs.renameSync(${sub}, ${sub} + '-moved');
+          fs.symlinkSync(${JSON.stringify(outside)}, ${sub});
+          const handle = await open(file, ...rest);
+          if (${swapBack}) { fs.unlinkSync(${sub}); fs.renameSync(${sub} + '-moved', ${sub}); }
+          return handle;
+        };
+        syncBuiltinESMExports();`);
+      const client = await connect({ GEMINI_IMAGE_INPUT_DIRS: allowed }, undefined, swap);
+      const result = await call(client, 'edit_image', { prompt: 'x', imagePath: path.join(allowed, 'sub', 'a.png') });
+      assert.ok(result.isError);
+      assert.match(result.text, /inside an allowed folder/);
+      assert.equal(existsSync(path.join(allowed, 'sub-moved')), !swapBack, 'the swap did not run');
+      assert.equal(stub.requests.length, 0);
+    });
+  }
 
   test('reads files only when the user has allowed a folder', async () => {
     const file = path.join(await tempDir(), 'a.png');

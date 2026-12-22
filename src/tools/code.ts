@@ -1,6 +1,6 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod';
-import { ask, emptyReplyError, TRUNCATED_NOTICE } from '../gemini.ts';
+import { ask, cutOffNotice, emptyReplyError } from '../gemini.ts';
 import { deliverImages, type Image, imagesIn } from '../images.ts';
 import { annotations, generationConfig, generationInputs, textBlock } from './shared.ts';
 
@@ -16,7 +16,7 @@ export function registerCode(server: McpServer): void {
         'Use it for calculations, data analysis or charts when you cannot run code yourself or the user asks for Gemini. ' +
         'It cannot reach local files, the network or this conversation, so put the data in the prompt. Python only, a fixed set of libraries (NumPy, pandas, SciPy, Matplotlib and others), 30 seconds per run. ' +
         'To run code on this computer, use another tool.',
-      inputSchema: z.object({
+      inputSchema: z.strictObject({
         prompt: z.string().min(1).describe('What to compute or plot, including the data'),
         ...generationInputs,
       }),
@@ -35,21 +35,21 @@ export function registerCode(server: McpServer): void {
       let ranCode = false;
       for (const step of reply.steps) {
         if (step.type === 'model_output') {
-          for (const part of step.content ?? []) if (part.type === 'text') sections.push(part.text);
+          for (const part of step.content ?? []) if (part.type === 'text' && part.text) sections.push(part.text);
           images.push(...imagesIn(step.content ?? []));
         } else if (step.type === 'code_execution_call') {
           ranCode = true;
-          sections.push(fence('python', step.arguments.code ?? ''));
+          sections.push(fence('python', step.arguments?.code ?? ''));
         } else if (step.type === 'code_execution_result') {
-          const parts = typeof step.result === 'string' ? [{ type: 'text' as const, text: step.result }] : step.result;
-          const text = parts.map((part) => (part.type === 'text' ? part.text : '')).join('');
+          const parts = Array.isArray(step.result) ? step.result : [{ type: 'text' as const, text: step.result ?? '' }];
+          const text = parts.map((part) => (part.type === 'text' ? (part.text ?? '') : '')).join('');
           sections.push(`${step.is_error ? 'Execution failed' : 'Output'}:\n${fence('', text || '(no text output)')}`);
           images.push(...imagesIn(parts));
         }
       }
       if (sections.length === 0 && images.length === 0) throw emptyReplyError(reply);
       if (!ranCode) sections.push('[Gemini answered without running any code, so nothing here was computed.]');
-      if (reply.truncated) sections.push(TRUNCATED_NOTICE);
+      sections.push(...cutOffNotice(reply));
 
       return { content: [textBlock(sections.join('\n\n')), ...(await deliverImages(images))] };
     },

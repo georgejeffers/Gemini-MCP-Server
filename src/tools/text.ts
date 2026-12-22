@@ -1,6 +1,6 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod';
-import { ask, emptyReplyError, TRUNCATED_NOTICE } from '../gemini.ts';
+import { ask, cutOffNotice, emptyReplyError } from '../gemini.ts';
 import { annotations, generationConfig, generationInputs, textBlock } from './shared.ts';
 
 export function registerText(server: McpServer): void {
@@ -12,7 +12,7 @@ export function registerText(server: McpServer): void {
         'Send one prompt to a Google Gemini model and return its text reply. Use it when the user asks for Gemini by name or wants a second opinion from another model. ' +
         'Gemini sees only what you pass here: not this conversation, local files or the web, so include all the context it needs. ' +
         'For follow-up questions use chat, for current facts use generate_with_search, and for results that must be computed use code_execution.',
-      inputSchema: z.object({
+      inputSchema: z.strictObject({
         prompt: z.string().min(1).describe('The complete prompt, including any text or code Gemini should work on'),
         systemInstruction: z
           .string()
@@ -30,7 +30,7 @@ export function registerText(server: McpServer): void {
         generation_config: generationConfig(config),
       });
       if (!reply.text) throw emptyReplyError(reply);
-      return { content: [textBlock(reply.text), ...(reply.truncated ? [textBlock(TRUNCATED_NOTICE)] : [])] };
+      return { content: [reply.text, ...cutOffNotice(reply)].map(textBlock) };
     },
   );
 }

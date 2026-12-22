@@ -1,14 +1,14 @@
 import type { Interactions } from '@google/genai';
 import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod';
-import { ask, emptyReplyError, TRUNCATED_NOTICE } from '../gemini.ts';
+import { ask, cutOffNotice, emptyReplyError } from '../gemini.ts';
 import { annotations, generationConfig, generationInputs, textBlock } from './shared.ts';
 
 function listSources(output: Interactions.Content[]): string[] {
   const sources = new Map<string, { title: string; cited: Set<string> }>();
   for (const part of output) {
     if (part.type !== 'text') continue;
-    const bytes = Buffer.from(part.text);
+    const bytes = Buffer.from(part.text ?? '');
     for (const note of part.annotations ?? []) {
       if (note.type !== 'url_citation' || !note.url) continue;
       const source = sources.get(note.url) ?? { title: note.title ?? note.url, cited: new Set<string>() };
@@ -33,7 +33,7 @@ export function registerSearch(server: McpServer): void {
         'Ask a Google Gemini model a question it answers from live Google Search results, returned with source URLs. Use it for news, prices, releases and other facts that change, ' +
         'or when the user asks for Google or Gemini search. It returns a written answer with sources, not a list of raw search results, and cannot be told to open a particular URL. ' +
         'The result says so when Gemini answered without searching. Google bills each search query on top of tokens, and current models need a paid Gemini API plan for it.',
-      inputSchema: z.object({
+      inputSchema: z.strictObject({
         prompt: z.string().min(1).describe('The question, with any dates, places or names that narrow the search'),
         ...generationInputs,
       }),
@@ -50,16 +50,15 @@ export function registerSearch(server: McpServer): void {
 
       const sources = listSources(reply.output);
       const queries = reply.steps.flatMap((step) =>
-        step.type === 'google_search_call' ? (step.arguments.queries ?? []) : [],
+        step.type === 'google_search_call' ? (step.arguments?.queries ?? []) : [],
       );
       const suggestions = reply.steps.flatMap((step) =>
-        step.type === 'google_search_result' ? step.result.flatMap((r) => r.search_suggestions ?? []) : [],
+        step.type === 'google_search_result' ? (step.result?.flatMap((r) => r.search_suggestions ?? []) ?? []) : [],
       );
 
-      const details = [];
-      if (reply.truncated) details.push(TRUNCATED_NOTICE);
+      const details = cutOffNotice(reply);
       if (sources.length > 0) {
-        details.push(`Sources (keep these links with the answer):\n${sources.join('\n')}`);
+        details.push(`Sources (show these links with the answer):\n${sources.join('\n')}`);
       } else {
         details.push(
           queries.length > 0
@@ -69,7 +68,7 @@ export function registerSearch(server: McpServer): void {
       }
       if (queries.length > 0) details.push(`Google searches: ${queries.join('; ')}`);
 
-      // Google's terms: show the answer unmodified, together with its links and Search Suggestions.
+      // Google's terms allow the answer to be shown only unmodified and with its Search Suggestions.
       return {
         content: [
           textBlock(reply.text),
